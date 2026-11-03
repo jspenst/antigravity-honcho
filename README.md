@@ -87,11 +87,13 @@ The plugin automatically reads `~/.honcho/config.json` (shared with `honcho init
 | :--- | :--- | :--- |
 | `HONCHO_API_KEY` | *(empty)* | API key (`hch-...` for Honcho Cloud; optional for self-hosted with `AUTH_USE_AUTH=false`) |
 | `HONCHO_URL` | `https://api.honcho.dev` *(with API key)* / `http://127.0.0.1:8000` *(without)* | Honcho backend URL (Cloud, local, Docker, or Tailscale) |
+| `HONCHO_MCP_URL` | *(built-in REST bridge)* | Optional remote Streamable HTTP MCP server URL (e.g. `http://127.0.0.1:3000/mcp`) |
 | `HONCHO_ENVIRONMENT` | *(auto)* | Optional preset (`cloud`/`production`, `demo`, or `local`) when `HONCHO_URL` is omitted |
 | `HONCHO_WORKSPACE_ID` | `antigravity` | Honcho workspace where data is stored |
 | `HONCHO_PEER_NAME` | `<OS username>` | Your human peer name |
 | `HONCHO_AI_PEER` | `antigravity` | AI agent peer name |
 | `HONCHO_SESSION_STRATEGY` | `project` | `project` (persistent session per repo) or `conversation` (isolated session per chat) |
+| `HONCHO_CUSTOM_INSTRUCTIONS` | *(software engineering preset)* | Custom domain instructions for Honcho's reasoning/deriver in the workspace |
 
 ### Example `~/.honcho/config.json` (Honcho Cloud)
 If you already ran `honcho init`, your existing `~/.honcho/config.json` works out of the box:
@@ -112,6 +114,7 @@ If you already ran `honcho init`, your existing `~/.honcho/config.json` works ou
 {
   "schemaVersion": 1,
   "baseUrl": "http://127.0.0.1:8000",
+  "mcpUrl": "http://127.0.0.1:3000/mcp",
   "workspace": "antigravity",
   "peerName": "developer",
   "enabled": true

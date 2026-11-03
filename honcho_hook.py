@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import ipaddress
 import json
 import os
 import re
@@ -44,6 +45,38 @@ MAX_CODE_BLOCK_LINES = 20
 MAX_REPRESENTATION_CHARS = 3_000
 MAX_SUMMARY_CHARS = 1_500
 BATCH_SIZE = 100
+SEMANTIC_MAX_DISTANCE = 0.45
+
+DEFAULT_REASONING_INSTRUCTIONS = (
+    "You are observing software engineering and technical problem-solving sessions in Google Antigravity IDE. "
+    "Extract ONLY durable, high-value facts about the user: "
+    "(1) programming languages, frameworks, libraries, and coding conventions they prefer; "
+    "(2) system architecture decisions, project structure, and persistent infrastructure topology "
+    "(e.g., server hostnames, static IPs/ports, OS/distro, deployment targets); "
+    "(3) recurring workflow habits, tooling preferences, and standing instructions. "
+    "DO NOT extract: "
+    "- transient task requests from a single turn (e.g., 'wants to analyze X', 'asked to test Y', 'wants to create a file'); "
+    "- temporary debugging hypotheses or ephemeral troubleshooting states (e.g., 'thinks IP did not update'); "
+    "- vague or context-free fragments (e.g., 'has a skill', 'has a private key file'); "
+    "- line-by-line configuration properties (MAC addresses, interface names, boilerplate flags) when a config or log is shared; "
+    "- NEVER extract passwords, secrets, tokens, API keys, or credentials of any kind. "
+    "Write conclusions concisely in the language predominantly used by the user, keeping peer name capitalization consistent."
+)
+
+DEFAULT_PEER_CARD_INSTRUCTIONS = (
+    "Maintain a concise developer profile covering: primary tech stack, infrastructure/homelab environment, "
+    "coding style and architectural preferences, and preferred communication language. Omit transient tasks and secrets."
+)
+
+DEFAULT_DREAM_INSTRUCTIONS = (
+    "Consolidate redundant or overly granular explicit observations into concise architectural or preference conclusions. "
+    "Discard obsolete debugging states and one-off task prompts."
+)
+
+DEFAULT_SUMMARY_INSTRUCTIONS = (
+    "Summarize technical decisions, implemented changes, architectural context, and open engineering tasks for this project session. "
+    "Omit secrets and credentials."
+)
 
 USER_REQUEST_RE = re.compile(
     r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
@@ -59,7 +92,7 @@ SECRET_RULES: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"\b(\w*(?:PASSWORD|PASSWD|PWD|SECRET|TOKEN|API_?KEY|ACCESS_KEY|PRIVATE_KEY|CLIENT_SECRET|CREDENTIALS?)\w*)"
+            r"\b([\w-]*(?:PASSWORD|PASSWD|PWD|PASSPHRASE|PSK|SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CLIENT_?SECRET|CREDENTIALS?)[\w-]*)"
             r"\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s;|&\"']+)",
             re.IGNORECASE,
         ),
@@ -67,7 +100,7 @@ SECRET_RULES: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"([\"']?\b\w*(?:password|passwd|pwd|secret|token|api_?key|access_?key|access_?token|refresh_?token|private_?key|client_?secret)\w*[\"']?\s*:\s*)"
+            r"([\"']?\b[\w-]*(?:password|passwd|pwd|passphrase|psk|secret|token|api_?key|access_?key|access_?token|refresh_?token|private_?key|client_?secret)[\w-]*[\"']?\s*:\s*)"
             r"(\"[^\"]+\"|'[^']+')",
             re.IGNORECASE,
         ),
@@ -75,7 +108,15 @@ SECRET_RULES: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"(--(?:password|passwd|pwd|token|api-?key|access-?token|auth-?token|secret|auth)[= ])"
+            r"([\"']?\b[\w-]*(?:password|passwd|pwd|passphrase|psk|secret|token|api_?key|access_?key|access_?token|refresh_?token|private_?key|client_?secret)[\w-]*[\"']?[ \t]*:[ \t]*)"
+            r"(?!null\b|true\b|false\b|yes\b|no\b|none\b|\[redacted\]|[~{\[\n#'\"])([^\s#,'\"\[\]{}]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[redacted]",
+    ),
+    (
+        re.compile(
+            r"(--(?:password|passwd|pwd|passphrase|psk|token|api-?key|access-?token|auth-?token|secret|auth)[= ])"
             r"(?:\"[^\"]*\"|'[^']*'|[^\s;|&\"']+)",
             re.IGNORECASE,
         ),
@@ -148,21 +189,67 @@ class ResolvedConfig:
         *,
         enabled: bool,
         base_url: str,
+        mcp_url: str | None,
         api_key: str | None,
         workspace: str,
         user_peer: str,
         ai_peer: str,
         session_strategy: str,
         timeout_sec: float,
+        custom_instructions: str | None = None,
     ) -> None:
         self.enabled = enabled
         self.base_url = base_url.rstrip("/")
+        self.mcp_url = mcp_url
         self.api_key = api_key
         self.workspace = sanitize_id(workspace, DEFAULT_WORKSPACE)
         self.user_peer = sanitize_id(user_peer, "user")
         self.ai_peer = sanitize_id(ai_peer, DEFAULT_AI_PEER)
         self.session_strategy = session_strategy
         self.timeout_sec = timeout_sec
+        self.custom_instructions = custom_instructions
+
+
+def build_workspace_configuration(custom_instructions: str | None = None) -> dict[str, Any]:
+    reasoning_instr = (
+        custom_instructions.strip()
+        if isinstance(custom_instructions, str) and custom_instructions.strip()
+        else DEFAULT_REASONING_INSTRUCTIONS
+    )
+    return {
+        "reasoning": {
+            "enabled": True,
+            "custom_instructions": reasoning_instr,
+        },
+        "peer_card": {
+            "use": True,
+            "create": True,
+            "custom_instructions": DEFAULT_PEER_CARD_INSTRUCTIONS,
+        },
+        "dream": {
+            "enabled": True,
+            "custom_instructions": DEFAULT_DREAM_INSTRUCTIONS,
+        },
+        "summary": {
+            "enabled": True,
+            "custom_instructions": DEFAULT_SUMMARY_INSTRUCTIONS,
+        },
+    }
+
+
+def _default_scheme_for_host(raw_netloc: str) -> str:
+    host = raw_netloc.split("/")[0].strip()
+    if host.startswith("[") and "]" in host:
+        host = host[1 : host.index("]")]
+    else:
+        host = host.split(":")[0].lower()
+    if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
+        return "http"
+    try:
+        ipaddress.ip_address(host)
+        return "http"
+    except ValueError:
+        return "https"
 
 
 def normalize_base_url(raw_url: str, fallback_url: str) -> str:
@@ -170,14 +257,26 @@ def normalize_base_url(raw_url: str, fallback_url: str) -> str:
     if not url:
         return fallback_url
     if "://" not in url:
-        host_part = url.split("/")[0].split(":")[0].lower()
-        is_local = host_part in ("localhost", "127.0.0.1", "::1")
-        url = f"{'http' if is_local else 'https'}://{url}"
+        url = f"{_default_scheme_for_host(url)}://{url}"
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         log_debug(f"Invalid URL scheme rejected, falling back to {fallback_url}")
         return fallback_url
     clean_path = re.sub(r"/v3/?$", "", parsed.path, flags=re.IGNORECASE).rstrip("/")
+    return urllib.parse.urlunparse((parsed.scheme.lower(), parsed.netloc, clean_path, "", "", ""))
+
+
+def normalize_mcp_url(raw_url: str) -> str | None:
+    url = raw_url.strip().rstrip("/")
+    if not url:
+        return None
+    if "://" not in url:
+        url = f"{_default_scheme_for_host(url)}://{url}"
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        log_debug("Invalid MCP URL scheme rejected")
+        return None
+    clean_path = parsed.path.rstrip("/") or "/mcp"
     return urllib.parse.urlunparse((parsed.scheme.lower(), parsed.netloc, clean_path, "", "", ""))
 
 
@@ -251,6 +350,9 @@ def load_config() -> ResolvedConfig:
     )
     base_url = normalize_base_url(raw_base_url, fallback_url)
 
+    raw_mcp_url = pick_str(["HONCHO_MCP_URL"], ["mcpUrl", "mcpServerUrl"], "")
+    mcp_url = normalize_mcp_url(raw_mcp_url) if raw_mcp_url else None
+
     try:
         default_user = getpass.getuser()
     except Exception:
@@ -260,6 +362,12 @@ def load_config() -> ResolvedConfig:
     user_peer = pick_str(["HONCHO_PEER_NAME", "HONCHO_USER_PEER"], "peerName", default_user)
     ai_peer = pick_str(["HONCHO_AI_PEER"], "aiPeer", DEFAULT_AI_PEER)
     session_strategy = pick_str(["HONCHO_SESSION_STRATEGY"], "sessionStrategy", "project").lower()
+    raw_custom_instr = pick_str(
+        ["HONCHO_CUSTOM_INSTRUCTIONS"],
+        ["customInstructions", "reasoningInstructions"],
+        "",
+    )
+    custom_instructions = raw_custom_instr if raw_custom_instr else None
 
     timeout_sec = 4.0
     env_timeout = os.environ.get("HONCHO_TIMEOUT_SEC")
@@ -272,12 +380,14 @@ def load_config() -> ResolvedConfig:
     return ResolvedConfig(
         enabled=enabled,
         base_url=base_url,
+        mcp_url=mcp_url,
         api_key=api_key,
         workspace=workspace,
         user_peer=user_peer,
         ai_peer=ai_peer,
         session_strategy=session_strategy,
         timeout_sec=timeout_sec,
+        custom_instructions=custom_instructions,
     )
 
 
@@ -396,8 +506,24 @@ class HonchoRestClient:
         ws = urllib.parse.quote(self.cfg.workspace, safe="")
         sid = urllib.parse.quote(session_id, safe="")
 
-        # 1. Garante que o workspace existe
-        self._request("POST", "/v3/workspaces", body={"id": self.cfg.workspace})
+        # 1. Garante que o workspace existe e inicializa instruções de domínio (não-destrutivo)
+        default_ws_cfg = build_workspace_configuration(self.cfg.custom_instructions)
+        ws_obj = self._request(
+            "POST",
+            "/v3/workspaces",
+            body={"id": self.cfg.workspace, "configuration": default_ws_cfg},
+        )
+        if isinstance(ws_obj, dict) and (
+            not ws_obj.get("configuration") or self.cfg.custom_instructions
+        ):
+            try:
+                self._request(
+                    "PUT",
+                    f"/v3/workspaces/{ws}",
+                    body={"configuration": default_ws_cfg},
+                )
+            except Exception as exc:
+                log_debug(f"Workspace configuration update skipped: {exc}")
 
         # 2. Garante a sessão com configuração de observação:
         #    observe_me=True apenas para o usuário humano, focando a memória nele.
@@ -433,20 +559,116 @@ class HonchoRestClient:
             total += len(chunk)
         return total
 
-    def get_peer_context(self, max_conclusions: int = 12) -> dict[str, Any] | None:
+    def get_peer_context(
+        self,
+        max_conclusions: int = 12,
+        search_query: str | None = None,
+    ) -> dict[str, Any] | None:
         ws = urllib.parse.quote(self.cfg.workspace, safe="")
         pid = urllib.parse.quote(self.cfg.user_peer, safe="")
+        query: dict[str, Any] = {"max_conclusions": max_conclusions}
+        if search_query:
+            query["search_query"] = search_query
+            query["search_top_k"] = max_conclusions
+            query["include_most_frequent"] = "true"
         try:
             res = self._request(
                 "GET",
                 f"/v3/workspaces/{ws}/peers/{pid}/context",
-                query={"max_conclusions": max_conclusions},
+                query=query,
             )
             return res if isinstance(res, dict) else None
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return None
             raise
+
+    def get_peer_card(self) -> list[str]:
+        ws = urllib.parse.quote(self.cfg.workspace, safe="")
+        pid = urllib.parse.quote(self.cfg.user_peer, safe="")
+        try:
+            res = self._request("GET", f"/v3/workspaces/{ws}/peers/{pid}/card")
+            if isinstance(res, dict) and isinstance(res.get("peer_card"), list):
+                return [
+                    line.strip()
+                    for line in res["peer_card"]
+                    if isinstance(line, str) and line.strip()
+                ]
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                log_debug(f"get_peer_card HTTP error: {exc}")
+        except Exception as exc:
+            log_debug(f"get_peer_card failed: {exc}")
+        return []
+
+    def get_session_representation(self, session_id: str) -> str:
+        ws = urllib.parse.quote(self.cfg.workspace, safe="")
+        pid = urllib.parse.quote(self.cfg.user_peer, safe="")
+        try:
+            res = self._request(
+                "POST",
+                f"/v3/workspaces/{ws}/peers/{pid}/representation",
+                body={"session_id": session_id},
+            )
+            if isinstance(res, dict) and isinstance(res.get("representation"), str):
+                return res["representation"].strip()
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                log_debug(f"get_session_representation HTTP error: {exc}")
+        except Exception as exc:
+            log_debug(f"get_session_representation failed: {exc}")
+        return ""
+
+    def list_global_conclusions(self, size: int = 25) -> list[dict[str, Any]]:
+        ws = urllib.parse.quote(self.cfg.workspace, safe="")
+        try:
+            res = self._request(
+                "POST",
+                f"/v3/workspaces/{ws}/conclusions/list",
+                body={
+                    "filters": {
+                        "observer_id": self.cfg.user_peer,
+                        "observed_id": self.cfg.user_peer,
+                    }
+                },
+                query={"page": 1, "size": size},
+            )
+            if isinstance(res, dict) and isinstance(res.get("items"), list):
+                return [
+                    item
+                    for item in res["items"]
+                    if isinstance(item, dict) and not item.get("session_id")
+                ]
+        except Exception as exc:
+            log_debug(f"list_global_conclusions failed: {exc}")
+        return []
+
+    def query_related_conclusions(
+        self,
+        query: str,
+        top_k: int = 6,
+        max_distance: float = SEMANTIC_MAX_DISTANCE,
+    ) -> list[dict[str, Any]]:
+        ws = urllib.parse.quote(self.cfg.workspace, safe="")
+        try:
+            res = self._request(
+                "POST",
+                f"/v3/workspaces/{ws}/conclusions/query",
+                body={
+                    "query": query,
+                    "top_k": top_k,
+                    "distance": max_distance,
+                    "filters": {
+                        "observer_id": self.cfg.user_peer,
+                        "observed_id": self.cfg.user_peer,
+                    },
+                },
+            )
+            if isinstance(res, list):
+                return [item for item in res if isinstance(item, dict)]
+        except Exception as exc:
+            log_debug(f"query_related_conclusions failed: {exc}")
+        return []
 
     def get_session_summaries(self, session_id: str) -> dict[str, Any] | None:
         ws = urllib.parse.quote(self.cfg.workspace, safe="")
@@ -572,7 +794,7 @@ def extract_new_messages(
 
             if source == "USER_EXPLICIT" and step_type == "USER_INPUT":
                 peer_id = cfg.user_peer
-                cleaned_text = redact_secrets(extract_user_prompt(raw_content))
+                cleaned_text = redact_secrets(collapse_code_blocks(extract_user_prompt(raw_content)))
             elif source == "MODEL" and step_type == "PLANNER_RESPONSE":
                 peer_id = cfg.ai_peer
                 cleaned_text = redact_secrets(collapse_code_blocks(raw_content.strip()))
@@ -603,6 +825,19 @@ def extract_new_messages(
     return messages, max_step
 
 
+def _build_project_search_query(payload: dict[str, Any], session_id: str) -> str:
+    tokens: list[str] = []
+    workspaces = payload.get("workspacePaths")
+    if isinstance(workspaces, list) and workspaces:
+        root = str(workspaces[0] or "").strip()
+        if root:
+            tokens.append(Path(root).name)
+    clean_sid = re.sub(rf"^{re.escape(HOST)}-", "", session_id)
+    if clean_sid and clean_sid not in tokens:
+        tokens.append(clean_sid)
+    return " ".join(tokens) or session_id
+
+
 def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[str, Any]:
     if not cfg.enabled:
         return {}
@@ -619,26 +854,50 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
             state["initialized_sessions"].append(session_key)
             save_state(state)
 
-        peer_ctx = client.get_peer_context(max_conclusions=12) or {}
+        card_items = client.get_peer_card()
+        session_rep = redact_secrets(client.get_session_representation(session_id))
+        global_items = client.list_global_conclusions(size=25)
+        search_query = _build_project_search_query(payload, session_id)
+        related_items = client.query_related_conclusions(
+            query=search_query,
+            top_k=6,
+            max_distance=SEMANTIC_MAX_DISTANCE,
+        )
         summaries = client.get_session_summaries(session_id) or {}
     except Exception as exc:
         log_debug(f"SessionStart ignorado (Honcho indisponível): {exc}")
         return {}
 
-    card_items = [
-        line for line in (peer_ctx.get("peer_card") or []) if isinstance(line, str) and line.strip()
-    ]
-    representation = str(peer_ctx.get("representation") or "").strip()
+    # Monta lista deduplicada de conclusões globais (session_id=None) + cross-project semanticamente relevantes
+    cross_project_lines: list[str] = []
+    seen_contents: set[str] = set()
+    for line in session_rep.splitlines():
+        cleaned = re.sub(r"^\[[^\]]+\]\s*", "", line).strip()
+        if cleaned:
+            seen_contents.add(cleaned.lower())
+
+    for item in global_items + related_items:
+        if item.get("session_id") == session_id:
+            continue
+        content = redact_secrets(str(item.get("content") or "").strip())
+        if not content or content.lower() in seen_contents:
+            continue
+        seen_contents.add(content.lower())
+        created = str(item.get("created_at") or "")[:19].replace("T", " ")
+        prefix = f"[{created}] " if created else "- "
+        cross_project_lines.append(f"{prefix}{content}")
+        if len(cross_project_lines) >= 8:
+            break
 
     long_sum = summaries.get("long_summary") if isinstance(summaries.get("long_summary"), dict) else None
     short_sum = summaries.get("short_summary") if isinstance(summaries.get("short_summary"), dict) else None
     summary_text = ""
     if long_sum and isinstance(long_sum.get("content"), str):
-        summary_text = long_sum["content"].strip()
+        summary_text = redact_secrets(long_sum["content"].strip())
     elif short_sum and isinstance(short_sum.get("content"), str):
-        summary_text = short_sum["content"].strip()
+        summary_text = redact_secrets(short_sum["content"].strip())
 
-    if not (card_items or representation or summary_text):
+    if not (card_items or session_rep or cross_project_lines or summary_text):
         log_debug(f"No prior memory for {cfg.user_peer} in session {session_id}.")
         return {}
 
@@ -648,9 +907,16 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
         "Automatic capture via hook is active for this conversation.",
     ]
     if card_items:
-        parts.append("Peer Card:\n" + "\n".join(f"- {item}" for item in card_items))
-    if representation:
-        parts.append("User Representation:\n" + clip(representation, MAX_REPRESENTATION_CHARS))
+        parts.append("Peer Card:\n" + "\n".join(f"- {redact_secrets(item)}" for item in card_items))
+    if session_rep:
+        parts.append(
+            f"Project Memory ({session_id}):\n" + clip(session_rep, MAX_REPRESENTATION_CHARS)
+        )
+    if cross_project_lines:
+        parts.append(
+            "Global & Related Workspace Memory:\n"
+            + clip("\n".join(cross_project_lines), MAX_REPRESENTATION_CHARS)
+        )
     if summary_text:
         parts.append("Recent summary for this project:\n" + clip(summary_text, MAX_SUMMARY_CHARS))
 
@@ -733,10 +999,27 @@ def detect_event(payload: dict[str, Any], explicit_event: str | None) -> str:
     return "session-start"
 
 
+def check_mcp_health(mcp_url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(mcp_url)
+        health_url = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, "/health", "", "", ""))
+        req = urllib.request.Request(
+            health_url,
+            headers={"Accept": "application/json", "User-Agent": f"{PLUGIN_NAME}/{PLUGIN_VERSION}"},
+            method="GET",
+        )
+        with _SAFE_OPENER.open(req, timeout=2.0) as resp:
+            return 200 <= resp.status < 300
+    except Exception as exc:
+        log_debug(f"MCP healthcheck falhou: {exc}")
+        return False
+
+
 def run_self_test(cfg: ResolvedConfig, sample_transcript: str | None) -> int:
     print("=== Antigravity <-> Honcho Diagnostics ===")
     print(f"Active (enabled)  : {cfg.enabled}")
     print(f"Honcho Base URL   : {redact_secrets(cfg.base_url)}")
+    print(f"Honcho MCP URL    : {redact_secrets(cfg.mcp_url) if cfg.mcp_url else '(built-in REST bridge)'}")
     print(f"Auth Configured   : {'YES (Bearer token)' if cfg.api_key else 'NO (unauthenticated)'}")
     print(f"Workspace ID      : {cfg.workspace}")
     print(f"User Peer         : {cfg.user_peer}")
@@ -746,7 +1029,10 @@ def run_self_test(cfg: ResolvedConfig, sample_transcript: str | None) -> int:
 
     client = HonchoRestClient(cfg)
     healthy = client.health()
-    print(f"Server Online     : {'YES' if healthy else 'NO (verify if container/API is running)'}")
+    print(f"API Server Online : {'YES' if healthy else 'NO (verify if container/API is running)'}")
+    if cfg.mcp_url:
+        mcp_ok = check_mcp_health(cfg.mcp_url)
+        print(f"MCP Server Online : {'YES' if mcp_ok else 'NO (verify if MCP container is running)'}")
 
     if sample_transcript:
         t_file = resolve_transcript_file(sample_transcript)
