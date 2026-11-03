@@ -525,12 +525,22 @@ class HonchoRestClient:
             except Exception as exc:
                 log_debug(f"Workspace configuration update skipped: {exc}")
 
-        # 2. Garante a sessão com configuração de observação:
+        # 2. Garante os peers e a sessão com configuração de observação:
         #    observe_me=True apenas para o usuário humano, focando a memória nele.
         peers_cfg = {
             self.cfg.user_peer: {"observe_me": True, "observe_others": False},
             self.cfg.ai_peer: {"observe_me": False, "observe_others": False},
         }
+        self._request(
+            "POST",
+            f"/v3/workspaces/{ws}/peers",
+            body={"id": self.cfg.user_peer, "configuration": {"observe_me": True}},
+        )
+        self._request(
+            "POST",
+            f"/v3/workspaces/{ws}/peers",
+            body={"id": self.cfg.ai_peer, "configuration": {"observe_me": False}},
+        )
         self._request(
             "POST",
             f"/v3/workspaces/{ws}/sessions",
@@ -542,6 +552,15 @@ class HonchoRestClient:
             f"/v3/workspaces/{ws}/sessions/{sid}/peers",
             body=peers_cfg,
         )
+        # POST /sessions/{sid}/peers não sobrescreve a config de peers já ativos na sessão;
+        # PUT /peers/{peer_id}/config garante que sessões pré-existentes recebam a config.
+        for peer_id, p_cfg in peers_cfg.items():
+            pid = urllib.parse.quote(peer_id, safe="")
+            self._request(
+                "PUT",
+                f"/v3/workspaces/{ws}/sessions/{sid}/peers/{pid}/config",
+                body=p_cfg,
+            )
 
     def add_messages(self, session_id: str, messages: list[dict[str, Any]]) -> int:
         if not messages:
