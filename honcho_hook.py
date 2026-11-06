@@ -43,7 +43,7 @@ DEFAULT_AI_PEER = "antigravity"
 MAX_MESSAGE_CHARS = 6_000
 MAX_CODE_BLOCK_LINES = 20
 MAX_REPRESENTATION_CHARS = 3_000
-MAX_SUMMARY_CHARS = 1_500
+MAX_SUMMARY_CHARS = 2_500
 BATCH_SIZE = 100
 SEMANTIC_MAX_DISTANCE = 0.45
 
@@ -58,6 +58,8 @@ DEFAULT_REASONING_INSTRUCTIONS = (
     "- transient task requests from a single turn (e.g., 'wants to analyze X', 'asked to test Y', 'wants to create a file'); "
     "- temporary debugging hypotheses or ephemeral troubleshooting states (e.g., 'thinks IP did not update'); "
     "- vague or context-free fragments (e.g., 'has a skill', 'has a private key file'); "
+    "- vague relative references lacking standalone context (e.g., 'item 4', 'option B', 'step 2', 'the previous plan'); "
+    "- redundant duplicates of already known facts (e.g., repeating the same host/IP/workspace unless explicitly updated or changed); "
     "- line-by-line configuration properties (MAC addresses, interface names, boilerplate flags) when a config or log is shared; "
     "- NEVER extract passwords, secrets, tokens, API keys, or credentials of any kind. "
     "Write conclusions concisely in the language predominantly used by the user, keeping peer name capitalization consistent."
@@ -70,12 +72,13 @@ DEFAULT_PEER_CARD_INSTRUCTIONS = (
 
 DEFAULT_DREAM_INSTRUCTIONS = (
     "Consolidate redundant or overly granular explicit observations into concise architectural or preference conclusions. "
-    "Discard obsolete debugging states and one-off task prompts."
+    "Deduplicate repeated facts (such as static server IPs, ports, and workspace configurations) keeping only the latest accurate fact. "
+    "Discard obsolete debugging states, one-off task prompts, and relative or context-free fragments."
 )
 
 DEFAULT_SUMMARY_INSTRUCTIONS = (
     "Summarize technical decisions, implemented changes, architectural context, and open engineering tasks for this project session. "
-    "Omit secrets and credentials."
+    "Keep summaries structured and concise. Omit secrets and credentials."
 )
 
 USER_REQUEST_RE = re.compile(
@@ -180,7 +183,18 @@ def collapse_code_blocks(text: str, max_lines: int = MAX_CODE_BLOCK_LINES) -> st
 def clip(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
-    return text[:max_chars].rstrip() + "…"
+    truncated = text[:max_chars]
+    cutoff = max(
+        truncated.rfind("\n\n"),
+        truncated.rfind(". "),
+        truncated.rfind(".\n"),
+    )
+    if cutoff > int(max_chars * 0.75):
+        return truncated[: cutoff + 1].strip()
+    last_space = truncated.rfind(" ")
+    if last_space > int(max_chars * 0.75):
+        return truncated[:last_space].rstrip() + "…"
+    return truncated.rstrip() + "…"
 
 
 class ResolvedConfig:
@@ -197,6 +211,7 @@ class ResolvedConfig:
         session_strategy: str,
         timeout_sec: float,
         custom_instructions: str | None = None,
+        cross_project_memory: bool = False,
     ) -> None:
         self.enabled = enabled
         self.base_url = base_url.rstrip("/")
@@ -208,6 +223,7 @@ class ResolvedConfig:
         self.session_strategy = session_strategy
         self.timeout_sec = timeout_sec
         self.custom_instructions = custom_instructions
+        self.cross_project_memory = cross_project_memory
 
 
 def build_workspace_configuration(custom_instructions: str | None = None) -> dict[str, Any]:
@@ -377,6 +393,12 @@ def load_config() -> ResolvedConfig:
         except ValueError:
             pass
 
+    cross_project_memory = pick_str(
+        ["HONCHO_CROSS_PROJECT", "HONCHO_CROSS_PROJECT_MEMORY"],
+        ["crossProjectMemory", "crossProject"],
+        "false",
+    ).lower() in ("1", "true", "yes", "on")
+
     return ResolvedConfig(
         enabled=enabled,
         base_url=base_url,
@@ -388,6 +410,7 @@ def load_config() -> ResolvedConfig:
         session_strategy=session_strategy,
         timeout_sec=timeout_sec,
         custom_instructions=custom_instructions,
+        cross_project_memory=cross_project_memory,
     )
 
 
@@ -667,8 +690,15 @@ class HonchoRestClient:
         query: str,
         top_k: int = 6,
         max_distance: float = SEMANTIC_MAX_DISTANCE,
+        session_id: str | None = None,
     ) -> list[dict[str, Any]]:
         ws = urllib.parse.quote(self.cfg.workspace, safe="")
+        filters: dict[str, Any] = {
+            "observer_id": self.cfg.user_peer,
+            "observed_id": self.cfg.user_peer,
+        }
+        if session_id:
+            filters["session_id"] = session_id
         try:
             res = self._request(
                 "POST",
@@ -677,10 +707,7 @@ class HonchoRestClient:
                     "query": query,
                     "top_k": top_k,
                     "distance": max_distance,
-                    "filters": {
-                        "observer_id": self.cfg.user_peer,
-                        "observed_id": self.cfg.user_peer,
-                    },
+                    "filters": filters,
                 },
             )
             if isinstance(res, list):
@@ -875,28 +902,53 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
 
         card_items = client.get_peer_card()
         session_rep = redact_secrets(client.get_session_representation(session_id))
-        global_items = client.list_global_conclusions(size=25)
         search_query = _build_project_search_query(payload, session_id)
-        related_items = client.query_related_conclusions(
+
+        # Conclusões específicas da sessão deste projeto
+        project_items = client.query_related_conclusions(
             query=search_query,
-            top_k=6,
-            max_distance=SEMANTIC_MAX_DISTANCE,
+            top_k=8,
+            session_id=session_id,
         )
+
+        # Conclusões verdadeiramente globais (sem session_id: persona, preferências e infra compartilhada)
+        global_items = client.list_global_conclusions(size=25)
+
+        # Cross-project opcional: estritamente delimitado e desligado por padrão para evitar ruído entre repositórios
+        cross_items: list[dict[str, Any]] = []
+        if cfg.cross_project_memory:
+            cross_items = client.query_related_conclusions(
+                query=search_query,
+                top_k=6,
+                max_distance=SEMANTIC_MAX_DISTANCE,
+            )
+
         summaries = client.get_session_summaries(session_id) or {}
     except Exception as exc:
         log_debug(f"SessionStart ignorado (Honcho indisponível): {exc}")
         return {}
 
-    # Monta lista deduplicada de conclusões globais (session_id=None) + cross-project semanticamente relevantes
-    cross_project_lines: list[str] = []
     seen_contents: set[str] = set()
     for line in session_rep.splitlines():
         cleaned = re.sub(r"^\[[^\]]+\]\s*", "", line).strip()
         if cleaned:
             seen_contents.add(cleaned.lower())
 
-    for item in global_items + related_items:
-        if item.get("session_id") == session_id:
+    # Extrai conclusões adicionais da própria sessão que não constem na representação
+    extra_project_lines: list[str] = []
+    for item in project_items:
+        content = redact_secrets(str(item.get("content") or "").strip())
+        if not content or content.lower() in seen_contents:
+            continue
+        seen_contents.add(content.lower())
+        created = str(item.get("created_at") or "")[:19].replace("T", " ")
+        prefix = f"[{created}] " if created else "- "
+        extra_project_lines.append(f"{prefix}{content}")
+
+    # Conclusões estritamente globais (session_id ausente/None)
+    global_lines: list[str] = []
+    for item in global_items:
+        if item.get("session_id"):
             continue
         content = redact_secrets(str(item.get("content") or "").strip())
         if not content or content.lower() in seen_contents:
@@ -904,9 +956,26 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
         seen_contents.add(content.lower())
         created = str(item.get("created_at") or "")[:19].replace("T", " ")
         prefix = f"[{created}] " if created else "- "
-        cross_project_lines.append(f"{prefix}{content}")
-        if len(cross_project_lines) >= 8:
+        global_lines.append(f"{prefix}{content}")
+        if len(global_lines) >= 8:
             break
+
+    # Conclusões cross-project (somente de outras sessões, apenas se explicitamente habilitado)
+    cross_lines: list[str] = []
+    if cfg.cross_project_memory and cross_items:
+        for item in cross_items:
+            sid = item.get("session_id")
+            if not sid or sid == session_id:
+                continue
+            content = redact_secrets(str(item.get("content") or "").strip())
+            if not content or content.lower() in seen_contents:
+                continue
+            seen_contents.add(content.lower())
+            created = str(item.get("created_at") or "")[:19].replace("T", " ")
+            prefix = f"[{created}] [{sid}] " if created else f"[{sid}] "
+            cross_lines.append(f"{prefix}{content}")
+            if len(cross_lines) >= 6:
+                break
 
     long_sum = summaries.get("long_summary") if isinstance(summaries.get("long_summary"), dict) else None
     short_sum = summaries.get("short_summary") if isinstance(summaries.get("short_summary"), dict) else None
@@ -916,7 +985,12 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
     elif short_sum and isinstance(short_sum.get("content"), str):
         summary_text = redact_secrets(short_sum["content"].strip())
 
-    if not (card_items or session_rep or cross_project_lines or summary_text):
+    proj_body = session_rep
+    if extra_project_lines:
+        extra_block = "## Project Decisions & Conclusions\n" + "\n".join(extra_project_lines)
+        proj_body = f"{proj_body}\n\n{extra_block}".strip() if proj_body else extra_block
+
+    if not (card_items or proj_body or global_lines or cross_lines or summary_text):
         log_debug(f"No prior memory for {cfg.user_peer} in session {session_id}.")
         return {}
 
@@ -927,14 +1001,19 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
     ]
     if card_items:
         parts.append("Peer Card:\n" + "\n".join(f"- {redact_secrets(item)}" for item in card_items))
-    if session_rep:
+    if proj_body:
         parts.append(
-            f"Project Memory ({session_id}):\n" + clip(session_rep, MAX_REPRESENTATION_CHARS)
+            f"Project Memory ({session_id}):\n" + clip(proj_body, MAX_REPRESENTATION_CHARS)
         )
-    if cross_project_lines:
+    if global_lines:
         parts.append(
-            "Global & Related Workspace Memory:\n"
-            + clip("\n".join(cross_project_lines), MAX_REPRESENTATION_CHARS)
+            "Global Developer Memory (Preferences & Shared Infra):\n"
+            + clip("\n".join(global_lines), MAX_REPRESENTATION_CHARS)
+        )
+    if cross_lines:
+        parts.append(
+            "Cross-Project Context (Related Sessions):\n"
+            + clip("\n".join(cross_lines), MAX_REPRESENTATION_CHARS)
         )
     if summary_text:
         parts.append("Recent summary for this project:\n" + clip(summary_text, MAX_SUMMARY_CHARS))
