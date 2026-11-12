@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import ipaddress
 import json
 import os
@@ -43,7 +44,7 @@ DEFAULT_AI_PEER = "antigravity"
 MAX_MESSAGE_CHARS = 6_000
 MAX_CODE_BLOCK_LINES = 20
 MAX_REPRESENTATION_CHARS = 3_000
-MAX_SUMMARY_CHARS = 2_500
+MAX_SUMMARY_CHARS = 4_500
 BATCH_SIZE = 100
 SEMANTIC_MAX_DISTANCE = 0.45
 
@@ -51,15 +52,17 @@ DEFAULT_REASONING_INSTRUCTIONS = (
     "You are observing software engineering and technical problem-solving sessions in Google Antigravity IDE. "
     "Extract ONLY durable, high-value facts about the user: "
     "(1) programming languages, frameworks, libraries, and coding conventions they prefer; "
-    "(2) system architecture decisions, project structure, and persistent infrastructure topology "
-    "(e.g., server hostnames, static IPs/ports, OS/distro, deployment targets); "
-    "(3) recurring workflow habits, tooling preferences, and standing instructions. "
+    "(2) lasting system architecture principles, domain modeling conventions, and persistent shared infrastructure "
+    "(e.g., permanent server hostnames, static service IPs/ports, deployment targets); "
+    "(3) recurring workflow habits, learning goals, tooling preferences, and standing instructions for agents. "
     "DO NOT extract: "
     "- transient task requests from a single turn (e.g., 'wants to analyze X', 'asked to test Y', 'wants to create a file'); "
-    "- temporary debugging hypotheses or ephemeral troubleshooting states (e.g., 'thinks IP did not update'); "
+    "- changelogs of completed issues/tickets/milestones or granular implementation recaps that already live in Git/summaries; "
+    "- screen-specific UI layout tweaks or intermediate implementation steps that may be revised in later iterations; "
+    "- temporary debugging hypotheses, ephemeral troubleshooting states, or client/LAN IPs inspected during one-off network checks; "
     "- vague or context-free fragments (e.g., 'has a skill', 'has a private key file'); "
     "- vague relative references lacking standalone context (e.g., 'item 4', 'option B', 'step 2', 'the previous plan'); "
-    "- redundant duplicates of already known facts (e.g., repeating the same host/IP/workspace unless explicitly updated or changed); "
+    "- redundant duplicates of already known facts (e.g., repeating the same stack, Docker workflow, or server IP unless changed); "
     "- line-by-line configuration properties (MAC addresses, interface names, boilerplate flags) when a config or log is shared; "
     "- NEVER extract passwords, secrets, tokens, API keys, or credentials of any kind. "
     "Write conclusions concisely in the language predominantly used by the user, keeping peer name capitalization consistent."
@@ -72,13 +75,16 @@ DEFAULT_PEER_CARD_INSTRUCTIONS = (
 
 DEFAULT_DREAM_INSTRUCTIONS = (
     "Consolidate redundant or overly granular explicit observations into concise architectural or preference conclusions. "
-    "Deduplicate repeated facts (such as static server IPs, ports, and workspace configurations) keeping only the latest accurate fact. "
-    "Discard obsolete debugging states, one-off task prompts, and relative or context-free fragments."
+    "When a newer decision supersedes an older one (such as UI navigation changes or updated conventions), keep only the latest fact. "
+    "Deduplicate repeated facts (such as Docker Compose usage, stack choices, static server IPs, and workspace configurations). "
+    "Discard obsolete debugging states, completed ticket changelogs, one-off task prompts, and relative or context-free fragments."
 )
 
 DEFAULT_SUMMARY_INSTRUCTIONS = (
-    "Summarize technical decisions, implemented changes, architectural context, and open engineering tasks for this project session. "
-    "Keep summaries structured and concise. Omit secrets and credentials."
+    "Maintain an executive summary of the project session focusing on: (1) core architecture and domain model, "
+    "(2) current functional state and recent meaningful changes, and (3) open product/engineering decisions or next steps. "
+    "Compact older closed issues into a brief baseline rather than listing every historical ticket in full, "
+    "and omit resolved environment/network troubleshooting logs, secrets, and credentials."
 )
 
 USER_REQUEST_RE = re.compile(
@@ -197,6 +203,64 @@ def clip(text: str, max_chars: int) -> str:
     return truncated.rstrip() + "…"
 
 
+def trim_representation_keep_newest(rep_text: str, max_chars: int) -> str:
+    """
+    Honcho's `/representation` formats observations in ascending chronological order
+    (oldest at the top, newest at the bottom). When the representation exceeds
+    `max_chars`, drop the oldest observation lines from the top of each section
+    so the most recent conclusions at the bottom are preserved intact.
+    """
+    text = rep_text.strip()
+    if len(text) <= max_chars:
+        return text
+
+    sections: list[tuple[str, list[str]]] = []
+    current_header = ""
+    current_items: list[str] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            if current_header or current_items:
+                sections.append((current_header, current_items))
+            current_header = line
+            current_items = []
+        else:
+            current_items.append(line)
+
+    if current_header or current_items:
+        sections.append((current_header, current_items))
+
+    def _render(sec_list: list[tuple[str, list[str]]]) -> str:
+        blocks: list[str] = []
+        for header, items in sec_list:
+            if not items:
+                continue
+            if header:
+                blocks.append(f"{header}\n\n" + "\n".join(items))
+            else:
+                blocks.append("\n".join(items))
+        return "\n\n".join(blocks).strip()
+
+    rendered = _render(sections)
+    while len(rendered) > max_chars:
+        # Drop the oldest item (index 0) from the section with the most items
+        best_idx = -1
+        best_len = 0
+        for idx, (_, items) in enumerate(sections):
+            if len(items) > best_len:
+                best_len = len(items)
+                best_idx = idx
+        if best_idx < 0 or best_len <= 1 and sum(len(it) for _, it in sections) <= 1:
+            break
+        sections[best_idx][1].pop(0)
+        rendered = _render(sections)
+
+    return clip(rendered, max_chars) if len(rendered) > max_chars else rendered
+
+
 class ResolvedConfig:
     def __init__(
         self,
@@ -251,6 +315,15 @@ def build_workspace_configuration(custom_instructions: str | None = None) -> dic
             "custom_instructions": DEFAULT_SUMMARY_INSTRUCTIONS,
         },
     }
+
+
+def workspace_config_hash(custom_instructions: str | None = None) -> str:
+    payload = json.dumps(
+        build_workspace_configuration(custom_instructions),
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def _default_scheme_for_host(raw_netloc: str) -> str:
@@ -529,24 +602,21 @@ class HonchoRestClient:
         ws = urllib.parse.quote(self.cfg.workspace, safe="")
         sid = urllib.parse.quote(session_id, safe="")
 
-        # 1. Garante que o workspace existe e inicializa instruções de domínio (não-destrutivo)
+        # 1. Garante que o workspace existe e sincroniza instruções de domínio
         default_ws_cfg = build_workspace_configuration(self.cfg.custom_instructions)
-        ws_obj = self._request(
+        self._request(
             "POST",
             "/v3/workspaces",
             body={"id": self.cfg.workspace, "configuration": default_ws_cfg},
         )
-        if isinstance(ws_obj, dict) and (
-            not ws_obj.get("configuration") or self.cfg.custom_instructions
-        ):
-            try:
-                self._request(
-                    "PUT",
-                    f"/v3/workspaces/{ws}",
-                    body={"configuration": default_ws_cfg},
-                )
-            except Exception as exc:
-                log_debug(f"Workspace configuration update skipped: {exc}")
+        try:
+            self._request(
+                "PUT",
+                f"/v3/workspaces/{ws}",
+                body={"configuration": default_ws_cfg},
+            )
+        except Exception as exc:
+            log_debug(f"Workspace configuration update skipped: {exc}")
 
         # 2. Garante os peers e a sessão com configuração de observação:
         #    observe_me=True apenas para o usuário humano, focando a memória nele.
@@ -671,6 +741,7 @@ class HonchoRestClient:
                     "filters": {
                         "observer_id": self.cfg.user_peer,
                         "observed_id": self.cfg.user_peer,
+                        "session_id": None,
                     }
                 },
                 query={"page": 1, "size": size},
@@ -735,16 +806,17 @@ def state_file_path() -> Path:
 def load_state() -> dict[str, Any]:
     path = state_file_path()
     if not path.is_file():
-        return {"cursors": {}, "initialized_sessions": []}
+        return {"cursors": {}, "initialized_sessions": [], "workspace_configs": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             data.setdefault("cursors", {})
             data.setdefault("initialized_sessions", [])
+            data.setdefault("workspace_configs", {})
             return data
     except Exception as exc:
         log_debug(f"Erro ao carregar estado: {exc}")
-    return {"cursors": {}, "initialized_sessions": []}
+    return {"cursors": {}, "initialized_sessions": [], "workspace_configs": {}}
 
 
 def save_state(state: dict[str, Any]) -> None:
@@ -894,14 +966,20 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
 
     try:
         state = load_state()
-        session_key = f"{cfg.base_url}|{cfg.workspace}:{session_id}"
-        if session_key not in state["initialized_sessions"]:
+        ws_key = f"{cfg.base_url}|{cfg.workspace}"
+        session_key = f"{ws_key}:{session_id}"
+        cfg_hash = workspace_config_hash(cfg.custom_instructions)
+        ws_configs = state.setdefault("workspace_configs", {})
+        if session_key not in state["initialized_sessions"] or ws_configs.get(ws_key) != cfg_hash:
             client.ensure_session_and_peers(session_id)
-            state["initialized_sessions"].append(session_key)
+            if session_key not in state["initialized_sessions"]:
+                state["initialized_sessions"].append(session_key)
+            ws_configs[ws_key] = cfg_hash
             save_state(state)
 
         card_items = client.get_peer_card()
-        session_rep = redact_secrets(client.get_session_representation(session_id))
+        raw_session_rep = redact_secrets(client.get_session_representation(session_id))
+        session_rep = trim_representation_keep_newest(raw_session_rep, MAX_REPRESENTATION_CHARS)
         search_query = _build_project_search_query(payload, session_id)
 
         # Conclusões específicas da sessão deste projeto
@@ -930,20 +1008,28 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
 
     seen_contents: set[str] = set()
     for line in session_rep.splitlines():
+        if line.strip().startswith("#"):
+            continue
         cleaned = re.sub(r"^\[[^\]]+\]\s*", "", line).strip()
         if cleaned:
             seen_contents.add(cleaned.lower())
 
-    # Extrai conclusões adicionais da própria sessão que não constem na representação
+    # Extrai conclusões adicionais da própria sessão que não constem na janela recente da representação
     extra_project_lines: list[str] = []
+    max_extra_chars = 900
+    current_extra_chars = 0
     for item in project_items:
         content = redact_secrets(str(item.get("content") or "").strip())
         if not content or content.lower() in seen_contents:
             continue
-        seen_contents.add(content.lower())
         created = str(item.get("created_at") or "")[:19].replace("T", " ")
         prefix = f"[{created}] " if created else "- "
-        extra_project_lines.append(f"{prefix}{content}")
+        formatted_line = f"{prefix}{content}"
+        if extra_project_lines and current_extra_chars + len(formatted_line) + 1 > max_extra_chars:
+            break
+        seen_contents.add(content.lower())
+        extra_project_lines.append(formatted_line)
+        current_extra_chars += len(formatted_line) + 1
 
     # Conclusões estritamente globais (session_id ausente/None)
     global_lines: list[str] = []
@@ -979,16 +1065,32 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
 
     long_sum = summaries.get("long_summary") if isinstance(summaries.get("long_summary"), dict) else None
     short_sum = summaries.get("short_summary") if isinstance(summaries.get("short_summary"), dict) else None
-    summary_text = ""
-    if long_sum and isinstance(long_sum.get("content"), str):
-        summary_text = redact_secrets(long_sum["content"].strip())
-    elif short_sum and isinstance(short_sum.get("content"), str):
-        summary_text = redact_secrets(short_sum["content"].strip())
+    long_text = (
+        redact_secrets(long_sum["content"].strip())
+        if long_sum and isinstance(long_sum.get("content"), str)
+        else ""
+    )
+    short_text = (
+        redact_secrets(short_sum["content"].strip())
+        if short_sum and isinstance(short_sum.get("content"), str)
+        else ""
+    )
+    # Prefere long_summary apenas quando cabe inteiro no orçamento; caso contrário,
+    # usa short_summary para preservar a síntese completa até o estado mais recente.
+    if long_text and len(long_text) <= MAX_SUMMARY_CHARS:
+        summary_text = long_text
+    elif short_text:
+        summary_text = short_text
+    else:
+        summary_text = long_text
 
-    proj_body = session_rep
     if extra_project_lines:
         extra_block = "## Project Decisions & Conclusions\n" + "\n".join(extra_project_lines)
-        proj_body = f"{proj_body}\n\n{extra_block}".strip() if proj_body else extra_block
+        rep_budget = max(1_200, MAX_REPRESENTATION_CHARS - len(extra_block) - 2)
+        trimmed_rep = trim_representation_keep_newest(session_rep, rep_budget)
+        proj_body = f"{trimmed_rep}\n\n{extra_block}".strip() if trimmed_rep else extra_block
+    else:
+        proj_body = session_rep
 
     if not (card_items or proj_body or global_lines or cross_lines or summary_text):
         log_debug(f"No prior memory for {cfg.user_peer} in session {session_id}.")
@@ -1063,12 +1165,17 @@ def handle_stop(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[str, Any]:
 
     session_id = resolve_session_id(payload, cfg)
     client = HonchoRestClient(cfg, model_name=model_name)
-    session_key = f"{cfg.base_url}|{cfg.workspace}:{session_id}"
+    ws_key = f"{cfg.base_url}|{cfg.workspace}"
+    session_key = f"{ws_key}:{session_id}"
+    cfg_hash = workspace_config_hash(cfg.custom_instructions)
+    ws_configs = state.setdefault("workspace_configs", {})
 
     try:
-        if session_key not in state.get("initialized_sessions", []):
+        if session_key not in state.get("initialized_sessions", []) or ws_configs.get(ws_key) != cfg_hash:
             client.ensure_session_and_peers(session_id)
-            state.setdefault("initialized_sessions", []).append(session_key)
+            if session_key not in state.setdefault("initialized_sessions", []):
+                state["initialized_sessions"].append(session_key)
+            ws_configs[ws_key] = cfg_hash
 
         try:
             sent = client.add_messages(session_id, messages)
