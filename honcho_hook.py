@@ -180,7 +180,7 @@ def collapse_code_blocks(text: str, max_lines: int = MAX_CODE_BLOCK_LINES) -> st
         body = match.group(1)
         line_count = body.count("\n") + 1
         if line_count > max_lines:
-            return f"[bloco de código omitido, {line_count} linhas]"
+            return f"[code block omitted, {line_count} lines]"
         return match.group(0)
 
     return FENCED_CODE_RE.sub(_replace, text)
@@ -276,6 +276,10 @@ class ResolvedConfig:
         timeout_sec: float,
         custom_instructions: str | None = None,
         cross_project_memory: bool = False,
+        sync_workspace_config: bool = True,
+        per_turn_recall: bool = True,
+        session_prefix: str = HOST,
+        sessions_map: dict[str, str] | None = None,
     ) -> None:
         self.enabled = enabled
         self.base_url = base_url.rstrip("/")
@@ -288,6 +292,10 @@ class ResolvedConfig:
         self.timeout_sec = timeout_sec
         self.custom_instructions = custom_instructions
         self.cross_project_memory = cross_project_memory
+        self.sync_workspace_config = sync_workspace_config
+        self.per_turn_recall = per_turn_recall
+        self.session_prefix = session_prefix
+        self.sessions_map = sessions_map or {}
 
 
 def build_workspace_configuration(custom_instructions: str | None = None) -> dict[str, Any]:
@@ -434,9 +442,17 @@ def load_config() -> ResolvedConfig:
 
     raw_base_url = pick_str(
         ["HONCHO_URL", "HONCHO_BASE_URL", "HONCHO_API_URL"],
-        ["baseUrl", "environmentUrl"],
-        fallback_url,
+        ["baseUrl", "environmentUrl", "endpoint"],
+        "",
     )
+    if not raw_base_url:
+        for block in (host_cfg, file_cfg):
+            ep = block.get("endpoint")
+            if isinstance(ep, dict) and isinstance(ep.get("baseUrl"), str) and ep["baseUrl"].strip():
+                raw_base_url = ep["baseUrl"].strip()
+                break
+    if not raw_base_url:
+        raw_base_url = fallback_url
     base_url = normalize_base_url(raw_base_url, fallback_url)
 
     raw_mcp_url = pick_str(["HONCHO_MCP_URL"], ["mcpUrl", "mcpServerUrl"], "")
@@ -472,6 +488,46 @@ def load_config() -> ResolvedConfig:
         "false",
     ).lower() in ("1", "true", "yes", "on")
 
+    # Avoid overwriting shared workspace instructions (e.g. claude_code) unless explicitly opted in.
+    default_sync_ws = sanitize_id(workspace, DEFAULT_WORKSPACE) == DEFAULT_WORKSPACE
+    sync_ws_env = os.environ.get("HONCHO_SYNC_WORKSPACE_CONFIG")
+    if sync_ws_env is not None:
+        sync_workspace_config = sync_ws_env.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        sync_workspace_config = default_sync_ws
+        for block in (host_cfg, file_cfg):
+            if isinstance(block.get("syncWorkspaceConfig"), bool):
+                sync_workspace_config = block["syncWorkspaceConfig"]
+                break
+
+    per_turn_recall = True
+    ptr_env = os.environ.get("HONCHO_PER_TURN_RECALL")
+    if ptr_env is not None:
+        per_turn_recall = ptr_env.strip().lower() not in ("0", "false", "no", "off")
+    else:
+        for block in (host_cfg, file_cfg):
+            if isinstance(block.get("perTurnRecall"), bool):
+                per_turn_recall = block["perTurnRecall"]
+                break
+
+    session_prefix = HOST
+    sp_env = os.environ.get("HONCHO_SESSION_PREFIX")
+    if sp_env is not None:
+        session_prefix = sp_env.strip()
+    else:
+        for block in (host_cfg, file_cfg):
+            if isinstance(block.get("sessionPrefix"), str):
+                session_prefix = block["sessionPrefix"].strip()
+                break
+
+    sessions_map: dict[str, str] = {}
+    for block in (file_cfg, host_cfg):
+        raw_sessions = block.get("sessions")
+        if isinstance(raw_sessions, dict):
+            for k, v in raw_sessions.items():
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                    sessions_map[os.path.normpath(os.path.expanduser(k.strip()))] = v.strip()
+
     return ResolvedConfig(
         enabled=enabled,
         base_url=base_url,
@@ -484,6 +540,10 @@ def load_config() -> ResolvedConfig:
         timeout_sec=timeout_sec,
         custom_instructions=custom_instructions,
         cross_project_memory=cross_project_memory,
+        sync_workspace_config=sync_workspace_config,
+        per_turn_recall=per_turn_recall,
+        session_prefix=session_prefix,
+        sessions_map=sessions_map,
     )
 
 
@@ -513,22 +573,37 @@ def git_origin_slug(root: str) -> str | None:
 
 
 def resolve_session_id(payload: dict[str, Any], cfg: ResolvedConfig) -> str:
+    prefix = f"{cfg.session_prefix}-" if cfg.session_prefix else ""
     conv_id = str(payload.get("conversationId") or "").strip()
     if cfg.session_strategy == "conversation" and conv_id:
-        return f"{HOST}-{sanitize_id(conv_id, 'session')}"
+        return f"{prefix}{sanitize_id(conv_id, 'session')}"
 
     workspaces = payload.get("workspacePaths")
     root = ""
     if isinstance(workspaces, list) and workspaces:
         root = str(workspaces[0] or "").strip()
+    if not root:
+        root = str(payload.get("cwd") or "").strip()
+
+    if root and cfg.sessions_map:
+        norm_root = os.path.normpath(os.path.expanduser(root))
+        best_match = ""
+        best_sid = ""
+        for mapped_dir, mapped_sid in cfg.sessions_map.items():
+            if norm_root == mapped_dir or norm_root.startswith(mapped_dir + os.sep):
+                if len(mapped_dir) > len(best_match):
+                    best_match = mapped_dir
+                    best_sid = mapped_sid
+        if best_sid:
+            return sanitize_id(best_sid, "default")
 
     if root:
         slug = git_origin_slug(root) or sanitize_id(Path(root).name, "project")
-        return f"{HOST}-{slug}"
+        return f"{prefix}{slug}"
 
     if conv_id:
-        return f"{HOST}-{sanitize_id(conv_id[:16], 'session')}"
-    return f"{HOST}-default"
+        return f"{prefix}{sanitize_id(conv_id[:16], 'session')}"
+    return f"{prefix}default"
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -602,21 +677,28 @@ class HonchoRestClient:
         ws = urllib.parse.quote(self.cfg.workspace, safe="")
         sid = urllib.parse.quote(session_id, safe="")
 
-        # 1. Garante que o workspace existe e sincroniza instruções de domínio
-        default_ws_cfg = build_workspace_configuration(self.cfg.custom_instructions)
-        self._request(
-            "POST",
-            "/v3/workspaces",
-            body={"id": self.cfg.workspace, "configuration": default_ws_cfg},
-        )
-        try:
+        # 1. Ensure the workspace exists; only overwrite its configuration if syncWorkspaceConfig is enabled
+        if self.cfg.sync_workspace_config:
+            default_ws_cfg = build_workspace_configuration(self.cfg.custom_instructions)
             self._request(
-                "PUT",
-                f"/v3/workspaces/{ws}",
-                body={"configuration": default_ws_cfg},
+                "POST",
+                "/v3/workspaces",
+                body={"id": self.cfg.workspace, "configuration": default_ws_cfg},
             )
-        except Exception as exc:
-            log_debug(f"Workspace configuration update skipped: {exc}")
+            try:
+                self._request(
+                    "PUT",
+                    f"/v3/workspaces/{ws}",
+                    body={"configuration": default_ws_cfg},
+                )
+            except Exception as exc:
+                log_debug(f"Workspace configuration update skipped: {exc}")
+        else:
+            self._request(
+                "POST",
+                "/v3/workspaces",
+                body={"id": self.cfg.workspace},
+            )
 
         # 2. Garante os peers e a sessão com configuração de observação:
         #    observe_me=True apenas para o usuário humano, focando a memória nele.
@@ -1196,10 +1278,80 @@ def handle_stop(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[str, Any]:
     return allow_stop
 
 
+def handle_pre_invocation(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[str, Any]:
+    """Query-driven per-turn memory recall using `lastUserInput` (once per unique prompt)."""
+    if not cfg.enabled or not cfg.per_turn_recall:
+        return {}
+
+    raw_prompt = str(payload.get("lastUserInput") or "").strip()
+    prompt = extract_user_prompt(raw_prompt)
+    if len(prompt) < 12:
+        return {}
+
+    conv_id = str(payload.get("conversationId") or "").strip()
+    prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
+    state = load_state()
+    recalled: dict[str, str] = state.setdefault("recalled_prompts", {})
+    if conv_id and recalled.get(conv_id) == prompt_hash:
+        return {}
+
+    session_id = resolve_session_id(payload, cfg)
+    model_name = payload.get("modelName") if isinstance(payload.get("modelName"), str) else None
+    client = HonchoRestClient(cfg, model_name=model_name)
+
+    try:
+        items = client.query_related_conclusions(
+            query=clip(prompt, 500),
+            top_k=5,
+            max_distance=0.65,
+            session_id=None if cfg.cross_project_memory else session_id,
+        )
+    except Exception as exc:
+        log_debug(f"PreInvocation recall skipped (Honcho unavailable): {exc}")
+        return {}
+
+    if conv_id:
+        recalled[conv_id] = prompt_hash
+        if len(recalled) > 500:
+            keys = list(recalled.keys())[-500:]
+            state["recalled_prompts"] = {k: recalled[k] for k in keys}
+        save_state(state)
+
+    lines: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        content = redact_secrets(str(item.get("content") or "").strip())
+        if not content or content.lower() in seen:
+            continue
+        seen.add(content.lower())
+        lines.append(f"- {content}")
+        if len(lines) >= 5:
+            break
+
+    if not lines:
+        return {}
+
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": (
+                        f"[Honcho Recall — session: {session_id}]\n"
+                        + "\n".join(lines)
+                    )
+                }
+            }
+        ]
+    }
+
+
 def detect_event(payload: dict[str, Any], explicit_event: str | None) -> str:
     if explicit_event and explicit_event != "auto":
         return explicit_event
-    if "terminationReason" in payload or "executionNum" in payload:
+    hook_name = str(payload.get("hookEventName") or "").strip()
+    if hook_name == "PreInvocation":
+        return "pre-invocation"
+    if hook_name == "Stop" or "terminationReason" in payload or "executionNum" in payload:
         return "stop"
     return "session-start"
 
@@ -1268,7 +1420,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Honcho memory hook for Antigravity")
     parser.add_argument(
         "--event",
-        choices=["auto", "session-start", "stop"],
+        choices=["auto", "session-start", "pre-invocation", "stop"],
         default="auto",
         help="Antigravity lifecycle event type (default: auto)",
     )
@@ -1307,6 +1459,8 @@ def main() -> int:
     event = detect_event(payload, args.event)
     if event == "stop":
         result = handle_stop(payload, cfg)
+    elif event == "pre-invocation":
+        result = handle_pre_invocation(payload, cfg)
     else:
         result = handle_session_start(payload, cfg)
 
