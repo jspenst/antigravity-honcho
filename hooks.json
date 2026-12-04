@@ -8,6 +8,13 @@
         "timeout": 8
       }
     ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python honcho_hook.py --event pre-invocation",
+        "timeout": 6
+      }
+    ],
     "Stop": [
       {
         "type": "command",
