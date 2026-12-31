@@ -14,7 +14,7 @@
 
 This plugin integrates [Honcho](https://honcho.dev) directly into **Google Antigravity**, providing:
 * **Transparent & Automatic Capture:** Every conversation turn is saved to Honcho automatically without manual tool calls, featuring secret/token redaction and long code block collapsing.
-* **Session Start Context Injection:** When opening a chat, Antigravity automatically receives your Peer Card, user representation profile, and project summary.
+* **Session Start & Per-Turn Recall:** When opening a chat, Antigravity automatically receives your Peer Card, user representation profile, and project summary; on subsequent turns (`PreInvocation`), newly relevant conclusions not yet in the chat window are recalled automatically without duplication.
 * **Complete & Ultra-fast MCP Server:** On-demand tools to search past conversations (`search`), query the dialectic reasoning agent (`chat`, `workspace_chat`), and record durable preferences (`create_conclusions`).
 * **Zero External Dependencies:** Built with pure Python using only standard library modules (`urllib`, `json`, `pathlib`), requiring no Node/Bun runtime on the client machine and eliminating boot-time failure risks.
 
@@ -93,7 +93,13 @@ The plugin automatically reads `~/.honcho/config.json` (shared with `honcho init
 | `HONCHO_PEER_NAME` | `<OS username>` | Your human peer name |
 | `HONCHO_AI_PEER` | `antigravity` | AI agent peer name |
 | `HONCHO_SESSION_STRATEGY` | `project` | `project` (persistent session per repo) or `conversation` (isolated session per chat) |
+| `HONCHO_SESSION_PREFIX` | `antigravity` | Prefix prepended to auto-resolved session IDs (set `""` or use `sessions` map in `~/.honcho/config.json` to share sessions across tools) |
+| `HONCHO_PER_TURN_RECALL` | `true` | Automatic per-turn semantic recall via `PreInvocation` for unseen conclusions (`true` / `false`) |
+| `HONCHO_SYNC_WORKSPACE_CONFIG` | `true` *(for `antigravity`)* / `false` *(other workspaces)* | Sync Antigravity's reasoning/dream/summary instructions to the workspace (disabled automatically on shared workspaces like `claude_code` unless opted in) |
+| `HONCHO_CROSS_PROJECT` | `false` | Allow semantic recall across other project sessions in the same workspace (`true` / `false`) |
 | `HONCHO_CUSTOM_INSTRUCTIONS` | *(software engineering preset)* | Custom domain instructions for Honcho's reasoning/deriver in the workspace |
+
+> **Shared `~/.honcho/config.json` interoperability:** Nested `endpoint.baseUrl` and directory-to-session mappings (`"sessions": { "/path/to/repo": "session-id" }`) written by other Honcho plugins (such as `@honcho-ai/claude-honcho` or OMP) are automatically respected.
 
 ### Example `~/.honcho/config.json` (Honcho Cloud)
 If you already ran `honcho init`, your existing `~/.honcho/config.json` works out of the box:
