@@ -168,6 +168,23 @@ def sanitize_id(value: str, fallback: str = "default") -> str:
     return cleaned or fallback
 
 
+def sanitize_explicit_id(value: str, fallback: str = "default") -> str:
+    """Sanitize explicit session IDs/prefixes while preserving case for cross-plugin compatibility."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip())
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")[:100]
+    return cleaned or fallback
+
+
+def _conclusion_fingerprint(text: str) -> str:
+    """Normalized content hash used to deduplicate conclusions across SessionStart and PreInvocation."""
+    cleaned = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", text.strip())
+    cleaned = re.sub(r"^-\s+", "", cleaned).strip().lower()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not cleaned:
+        return ""
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+
+
 def redact_secrets(text: str) -> str:
     out = text
     for pattern, replacement in SECRET_RULES:
@@ -440,16 +457,25 @@ def load_config() -> ResolvedConfig:
     else:
         fallback_url = DEFAULT_CLOUD_BASE_URL if api_key else DEFAULT_LOCAL_BASE_URL
 
-    raw_base_url = pick_str(
-        ["HONCHO_URL", "HONCHO_BASE_URL", "HONCHO_API_URL"],
-        ["baseUrl", "environmentUrl", "endpoint"],
-        "",
-    )
+    raw_base_url = ""
+    for env_key in ("HONCHO_URL", "HONCHO_BASE_URL", "HONCHO_API_URL"):
+        env_val = os.environ.get(env_key)
+        if env_val and env_val.strip():
+            raw_base_url = env_val.strip()
+            break
     if not raw_base_url:
         for block in (host_cfg, file_cfg):
-            ep = block.get("endpoint")
-            if isinstance(ep, dict) and isinstance(ep.get("baseUrl"), str) and ep["baseUrl"].strip():
-                raw_base_url = ep["baseUrl"].strip()
+            for key in ("baseUrl", "environmentUrl", "endpoint"):
+                val = block.get(key)
+                if isinstance(val, str) and val.strip():
+                    raw_base_url = val.strip()
+                    break
+                if key == "endpoint" and isinstance(val, dict):
+                    nested = val.get("baseUrl")
+                    if isinstance(nested, str) and nested.strip():
+                        raw_base_url = nested.strip()
+                        break
+            if raw_base_url:
                 break
     if not raw_base_url:
         raw_base_url = fallback_url
@@ -510,15 +536,17 @@ def load_config() -> ResolvedConfig:
                 per_turn_recall = block["perTurnRecall"]
                 break
 
-    session_prefix = HOST
+    raw_prefix = HOST
     sp_env = os.environ.get("HONCHO_SESSION_PREFIX")
     if sp_env is not None:
-        session_prefix = sp_env.strip()
+        raw_prefix = sp_env.strip()
     else:
         for block in (host_cfg, file_cfg):
             if isinstance(block.get("sessionPrefix"), str):
-                session_prefix = block["sessionPrefix"].strip()
+                raw_prefix = block["sessionPrefix"].strip()
                 break
+    raw_prefix = raw_prefix.rstrip("-")
+    session_prefix = sanitize_explicit_id(raw_prefix, "") if raw_prefix else ""
 
     sessions_map: dict[str, str] = {}
     for block in (file_cfg, host_cfg):
@@ -595,7 +623,7 @@ def resolve_session_id(payload: dict[str, Any], cfg: ResolvedConfig) -> str:
                     best_match = mapped_dir
                     best_sid = mapped_sid
         if best_sid:
-            return sanitize_id(best_sid, "default")
+            return sanitize_explicit_id(best_sid, "default")
 
     if root:
         slug = git_origin_slug(root) or sanitize_id(Path(root).name, "project")
@@ -844,6 +872,7 @@ class HonchoRestClient:
         top_k: int = 6,
         max_distance: float = SEMANTIC_MAX_DISTANCE,
         session_id: str | None = None,
+        raise_on_error: bool = False,
     ) -> list[dict[str, Any]]:
         ws = urllib.parse.quote(self.cfg.workspace, safe="")
         filters: dict[str, Any] = {
@@ -867,6 +896,8 @@ class HonchoRestClient:
                 return [item for item in res if isinstance(item, dict)]
         except Exception as exc:
             log_debug(f"query_related_conclusions failed: {exc}")
+            if raise_on_error:
+                raise
         return []
 
     def get_session_summaries(self, session_id: str) -> dict[str, Any] | None:
@@ -886,19 +917,28 @@ def state_file_path() -> Path:
 
 
 def load_state() -> dict[str, Any]:
+    default_state: dict[str, Any] = {
+        "cursors": {},
+        "initialized_sessions": [],
+        "workspace_configs": {},
+        "recalled_prompts": {},
+        "injected_conclusions": {},
+    }
     path = state_file_path()
     if not path.is_file():
-        return {"cursors": {}, "initialized_sessions": [], "workspace_configs": {}}
+        return default_state
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             data.setdefault("cursors", {})
             data.setdefault("initialized_sessions", [])
             data.setdefault("workspace_configs", {})
+            data.setdefault("recalled_prompts", {})
+            data.setdefault("injected_conclusions", {})
             return data
     except Exception as exc:
         log_debug(f"Erro ao carregar estado: {exc}")
-    return {"cursors": {}, "initialized_sessions": [], "workspace_configs": {}}
+    return default_state
 
 
 def save_state(state: dict[str, Any]) -> None:
@@ -913,6 +953,19 @@ def save_state(state: dict[str, Any]) -> None:
         init_sessions = state.get("initialized_sessions", [])
         if isinstance(init_sessions, list) and len(init_sessions) > 200:
             state["initialized_sessions"] = init_sessions[-200:]
+        recalled = state.get("recalled_prompts", {})
+        if isinstance(recalled, dict) and len(recalled) > 500:
+            keys = list(recalled.keys())[-500:]
+            state["recalled_prompts"] = {k: recalled[k] for k in keys}
+        injected = state.get("injected_conclusions", {})
+        if isinstance(injected, dict):
+            if len(injected) > 300:
+                keys = list(injected.keys())[-300:]
+                injected = {k: injected[k] for k in keys}
+            state["injected_conclusions"] = {
+                k: (v[-250:] if isinstance(v, list) else [])
+                for k, v in injected.items()
+            }
 
         tmp_path = path.with_suffix(".tmp")
         tmp_path.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1025,14 +1078,20 @@ def extract_new_messages(
     return messages, max_step
 
 
-def _build_project_search_query(payload: dict[str, Any], session_id: str) -> str:
+def _build_project_search_query(
+    payload: dict[str, Any],
+    session_id: str,
+    session_prefix: str = HOST,
+) -> str:
     tokens: list[str] = []
     workspaces = payload.get("workspacePaths")
     if isinstance(workspaces, list) and workspaces:
         root = str(workspaces[0] or "").strip()
         if root:
             tokens.append(Path(root).name)
-    clean_sid = re.sub(rf"^{re.escape(HOST)}-", "", session_id)
+    clean_sid = session_id
+    for pref in filter(None, {session_prefix, HOST}):
+        clean_sid = re.sub(rf"^{re.escape(pref)}-", "", clean_sid)
     if clean_sid and clean_sid not in tokens:
         tokens.append(clean_sid)
     return " ".join(tokens) or session_id
@@ -1043,6 +1102,7 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
         return {}
 
     session_id = resolve_session_id(payload, cfg)
+    conv_id = str(payload.get("conversationId") or "").strip()
     model_name = payload.get("modelName") if isinstance(payload.get("modelName"), str) else None
     client = HonchoRestClient(cfg, model_name=model_name)
 
@@ -1052,17 +1112,19 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
         session_key = f"{ws_key}:{session_id}"
         cfg_hash = workspace_config_hash(cfg.custom_instructions)
         ws_configs = state.setdefault("workspace_configs", {})
-        if session_key not in state["initialized_sessions"] or ws_configs.get(ws_key) != cfg_hash:
+        need_ws_sync = cfg.sync_workspace_config and ws_configs.get(ws_key) != cfg_hash
+        if session_key not in state["initialized_sessions"] or need_ws_sync:
             client.ensure_session_and_peers(session_id)
             if session_key not in state["initialized_sessions"]:
                 state["initialized_sessions"].append(session_key)
-            ws_configs[ws_key] = cfg_hash
+            if cfg.sync_workspace_config:
+                ws_configs[ws_key] = cfg_hash
             save_state(state)
 
         card_items = client.get_peer_card()
         raw_session_rep = redact_secrets(client.get_session_representation(session_id))
         session_rep = trim_representation_keep_newest(raw_session_rep, MAX_REPRESENTATION_CHARS)
-        search_query = _build_project_search_query(payload, session_id)
+        search_query = _build_project_search_query(payload, session_id, cfg.session_prefix)
 
         # Conclusões específicas da sessão deste projeto
         project_items = client.query_related_conclusions(
@@ -1178,6 +1240,27 @@ def handle_session_start(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[s
         log_debug(f"No prior memory for {cfg.user_peer} in session {session_id}.")
         return {}
 
+    if conv_id:
+        injected_hashes: list[str] = []
+        seen_hashes: set[str] = set()
+        for source_line in (
+            list(card_items)
+            + proj_body.splitlines()
+            + global_lines
+            + cross_lines
+        ):
+            stripped = source_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            fp = _conclusion_fingerprint(stripped)
+            if fp and fp not in seen_hashes:
+                seen_hashes.add(fp)
+                injected_hashes.append(fp)
+        if injected_hashes:
+            latest_state = load_state()
+            latest_state.setdefault("injected_conclusions", {})[conv_id] = injected_hashes
+            save_state(latest_state)
+
     parts = [
         f"[Honcho Memory — user: {cfg.user_peer} | workspace: {cfg.workspace} | session: {session_id}]",
         "Consider the notes below as accumulated context from previous sessions (verify against current code if there is conflict).",
@@ -1251,13 +1334,15 @@ def handle_stop(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[str, Any]:
     session_key = f"{ws_key}:{session_id}"
     cfg_hash = workspace_config_hash(cfg.custom_instructions)
     ws_configs = state.setdefault("workspace_configs", {})
+    need_ws_sync = cfg.sync_workspace_config and ws_configs.get(ws_key) != cfg_hash
 
     try:
-        if session_key not in state.get("initialized_sessions", []) or ws_configs.get(ws_key) != cfg_hash:
+        if session_key not in state.get("initialized_sessions", []) or need_ws_sync:
             client.ensure_session_and_peers(session_id)
             if session_key not in state.setdefault("initialized_sessions", []):
                 state["initialized_sessions"].append(session_key)
-            ws_configs[ws_key] = cfg_hash
+            if cfg.sync_workspace_config:
+                ws_configs[ws_key] = cfg_hash
 
         try:
             sent = client.add_messages(session_id, messages)
@@ -1278,14 +1363,26 @@ def handle_stop(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[str, Any]:
     return allow_stop
 
 
+def _is_meaningful_recall_query(text: str) -> bool:
+    """Skip short conversational acknowledgements that carry no semantic search signal."""
+    if len(text) < 18:
+        return False
+    words = re.findall(r"\w+", text, flags=re.UNICODE)
+    return any(len(w) >= 5 for w in words)
+
+
 def handle_pre_invocation(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[str, Any]:
-    """Query-driven per-turn memory recall using `lastUserInput` (once per unique prompt)."""
+    """Query-driven per-turn memory recall using `lastUserInput` (once per turn, unseen facts only)."""
+    inv_num = payload.get("invocationNum")
+    if isinstance(inv_num, int) and inv_num > 0:
+        return {}
+
     if not cfg.enabled or not cfg.per_turn_recall:
         return {}
 
     raw_prompt = str(payload.get("lastUserInput") or "").strip()
-    prompt = extract_user_prompt(raw_prompt)
-    if len(prompt) < 12:
+    prompt = collapse_code_blocks(extract_user_prompt(raw_prompt), max_lines=6).strip()
+    if not _is_meaningful_recall_query(prompt):
         return {}
 
     conv_id = str(payload.get("conversationId") or "").strip()
@@ -1303,30 +1400,39 @@ def handle_pre_invocation(payload: dict[str, Any], cfg: ResolvedConfig) -> dict[
         items = client.query_related_conclusions(
             query=clip(prompt, 500),
             top_k=5,
-            max_distance=0.65,
+            max_distance=SEMANTIC_MAX_DISTANCE,
             session_id=None if cfg.cross_project_memory else session_id,
+            raise_on_error=True,
         )
     except Exception as exc:
         log_debug(f"PreInvocation recall skipped (Honcho unavailable): {exc}")
         return {}
 
-    if conv_id:
-        recalled[conv_id] = prompt_hash
-        if len(recalled) > 500:
-            keys = list(recalled.keys())[-500:]
-            state["recalled_prompts"] = {k: recalled[k] for k in keys}
-        save_state(state)
+    injected_map: dict[str, list[str]] = state.setdefault("injected_conclusions", {})
+    existing_hashes = list(injected_map.get(conv_id) or []) if conv_id else []
+    seen_hashes: set[str] = set(existing_hashes)
 
     lines: list[str] = []
-    seen: set[str] = set()
     for item in items:
         content = redact_secrets(str(item.get("content") or "").strip())
-        if not content or content.lower() in seen:
+        if not content:
             continue
-        seen.add(content.lower())
-        lines.append(f"- {content}")
+        fp = _conclusion_fingerprint(content)
+        if not fp or fp in seen_hashes:
+            continue
+        seen_hashes.add(fp)
+        existing_hashes.append(fp)
+        sid = str(item.get("session_id") or "").strip()
+        prefix = f"[{sid}] " if (cfg.cross_project_memory and sid and sid != session_id) else ""
+        lines.append(f"- {prefix}{content}")
         if len(lines) >= 5:
             break
+
+    if conv_id:
+        recalled[conv_id] = prompt_hash
+        if lines:
+            injected_map[conv_id] = existing_hashes
+        save_state(state)
 
     if not lines:
         return {}
@@ -1379,9 +1485,12 @@ def run_self_test(cfg: ResolvedConfig, sample_transcript: str | None) -> int:
     print(f"Honcho MCP URL    : {redact_secrets(cfg.mcp_url) if cfg.mcp_url else '(built-in REST bridge)'}")
     print(f"Auth Configured   : {'YES (Bearer token)' if cfg.api_key else 'NO (unauthenticated)'}")
     print(f"Workspace ID      : {cfg.workspace}")
+    print(f"Sync WS Config    : {cfg.sync_workspace_config}")
     print(f"User Peer         : {cfg.user_peer}")
     print(f"Agent Peer        : {cfg.ai_peer}")
     print(f"Session Strategy  : {cfg.session_strategy}")
+    print(f"Session Prefix    : {cfg.session_prefix or '(none)'}")
+    print(f"Per-Turn Recall   : {cfg.per_turn_recall}")
     print(f"State File        : {state_file_path()}")
 
     client = HonchoRestClient(cfg)
@@ -1435,10 +1544,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    cfg = load_config()
-
     if args.test:
-        return run_self_test(cfg, args.transcript)
+        return run_self_test(load_config(), args.transcript)
 
     raw_stdin = ""
     if not sys.stdin.isatty():
@@ -1457,6 +1564,13 @@ def main() -> int:
             pass
 
     event = detect_event(payload, args.event)
+    inv_num = payload.get("invocationNum")
+    if event == "pre-invocation" and isinstance(inv_num, int) and inv_num > 0:
+        sys.stdout.write("{}\n")
+        sys.stdout.flush()
+        return 0
+
+    cfg = load_config()
     if event == "stop":
         result = handle_stop(payload, cfg)
     elif event == "pre-invocation":
